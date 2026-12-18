@@ -138,3 +138,19 @@ jobs:
         run: uv build --out-dir dist
       - name: Verify isolated wheel installation and command
         run: uv run --no-project --python 3.13 python tools/smoke_test_install.py --wheel-dir dist --profile '${{ matrix.profile }}'
+
+  # one status, whatever the matrices are, for main's branch protection (and so dependabot auto-merge) to require
+  required-checks:
+    name: Required checks
+    runs-on: ubuntu-latest
+    needs: [test, device-check, package-profiles]
+    if: always()
+    steps:
+      - name: Check every job succeeded
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "results: $RESULTS"
+          for result in $RESULTS; do
+            [[ "$result" == success ]] || exit 1
+          done
