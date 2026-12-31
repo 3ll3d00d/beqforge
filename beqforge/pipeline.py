@@ -2237,7 +2237,9 @@ def run(
         else:
             answer, options = fitted[proposal.label]
 
-        def judge(filters, error, measured, proposal=proposal):
+        applied = _Applied()
+
+        def judge(filters, error, measured, proposal=proposal, applied=applied):
             return _judge(
                 proposal.label,
                 filters,
@@ -2256,6 +2258,7 @@ def run(
                 measured=measured,
                 sub_samples=sub,
                 unfiltered=unfiltered,
+                applied=applied,
             )
 
         with timings.stage(f"judge/{proposal.label}"):
@@ -2598,6 +2601,23 @@ def _lifts_beyond_goal(candidate: Candidate, params: PipelineParams) -> bool:
     return _lift_db(candidate) > params.accept.goal_tolerance_db
 
 
+@dataclass(slots=True)
+class _Applied:
+    """The cascade `_judge` last put through the sub feed, and what that measured.
+
+    `_choose_fit` judges the fit it keeps twice, the second time only for headroom, so the
+    second judge reads both off here rather than filtering the feed and measuring it again.
+    One for each proposal: the target, band and feed the correction was measured with are
+    then the same by construction, and the cascade is all there is to check. It keeps the
+    last cascade alone, because a waveform is 51 MB on a two-hour title.
+    """
+
+    filters: list[BiquadSpec] | None = None
+    waveform: np.ndarray | None = None
+    """The filtered feed with its ring-out; `None` for a cascade that has none (unstable)."""
+    correction: Correction | None = None
+
+
 def _judge(
     label: str,
     filters: list[BiquadSpec],
@@ -2616,6 +2636,7 @@ def _judge(
     measured: bool = True,
     sub_samples: np.ndarray | None = None,
     unfiltered: Unfiltered | None = None,
+    applied: _Applied | None = None,
 ) -> Candidate:
     """Publish, verify and assess one proposed cascade.
 
@@ -2625,7 +2646,8 @@ def _judge(
     it is never gated, so the verdict is the same, and it is most of a judge's cost.
     `sub_samples` is the sub feed and `unfiltered` its `measure_unfiltered`, when the caller
     already has them: the same for every candidate, so `run` builds them once rather than
-    once a judge.
+    once a judge. `applied` carries one proposal's last filtered feed and correction from one
+    judge to the next, so judging the same cascade again measures only what the first did not.
     """
     optimiser_filters = filters
     filters = publication_filters(filters)
@@ -2639,37 +2661,44 @@ def _judge(
     if sub is None:
         raise ValueError("playback verification unavailable: no channel decomposition")
     with timings.detail("judge.verify"):
-        # One filtered waveform for verify and headroom: the head of the ring-out one is the
-        # same samples verify would filter for itself. Left to each when there is none to be
-        # had (an unstable cascade), so their own reasons stand.
-        tailed = None
-        if measured:
-            try:
-                tailed = device_waveform(
-                    filters,
-                    sub,
-                    float(material.fs),
-                    params.realisation,
-                    include_tail=True,
-                )
-            except ValueError:
-                tailed = None
-        correction = verify(
-            filters,
-            sub,
-            float(material.fs),
-            # the same for every candidate, so `run` passes the one `analyse` found
-            band_hz=judged_band or judged_band_hz(material, diagnosis, params),
-            diagnose_params=params.diagnose,
-            exclude_bands_hz=params.exclude_bands_hz,
-            accept_params=params.accept,
-            realisation=params.realisation,
-            priced_target_db=target,
-            reference_samples=material.mono_mix,
-            playback_model=params.playback.description(),
-            unfiltered=unfiltered,
-            corrected=None if tailed is None else tailed[: len(sub)],
-        )
+        if applied is not None and applied.filters == filters:
+            tailed, correction = applied.waveform, applied.correction
+        else:
+            # One filtered waveform for verify and headroom: the head of the ring-out one is
+            # the same samples verify would filter for itself. Left to each when there is none
+            # to be had (an unstable cascade), so their own reasons stand.
+            tailed = None
+            if measured or applied is not None:
+                try:
+                    tailed = device_waveform(
+                        filters,
+                        sub,
+                        float(material.fs),
+                        params.realisation,
+                        include_tail=True,
+                    )
+                except ValueError:
+                    tailed = None
+            correction = verify(
+                filters,
+                sub,
+                float(material.fs),
+                # the same for every candidate, so `run` passes the one `analyse` found
+                band_hz=judged_band or judged_band_hz(material, diagnosis, params),
+                diagnose_params=params.diagnose,
+                exclude_bands_hz=params.exclude_bands_hz,
+                accept_params=params.accept,
+                realisation=params.realisation,
+                priced_target_db=target,
+                reference_samples=material.mono_mix,
+                playback_model=params.playback.description(),
+                unfiltered=unfiltered,
+                corrected=None if tailed is None else tailed[: len(sub)],
+            )
+            if applied is not None:
+                applied.filters = filters
+                applied.waveform = tailed
+                applied.correction = correction
     if measured:
         with timings.detail("judge.headroom"):
             headroom = measure_headroom(

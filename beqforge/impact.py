@@ -422,6 +422,7 @@ FEATURES: tuple[Feature, ...] = (
         (
             "verify:*",
             "pipeline:_judge",
+            "pipeline:_Applied*",
             "pipeline:PipelineParams.verify_floor_hz",
             "pipeline:PipelineParams.judge_from_content_edge",
         ),
