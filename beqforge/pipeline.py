@@ -1265,7 +1265,13 @@ def counterfactual_targets(
     if not names:
         return []
     # Reuse channel spectra across restoration caps.
-    restoration = _Restoration(material, diagnosis, params.playback, names)
+    restoration = _Restoration(
+        material,
+        diagnosis,
+        params.playback,
+        names,
+        mix_db=None if measured is None else measured[1],
+    )
     deficit = low_end_deficit_db(
         material, params, diagnosis.noise_floor_hz, measured=measured
     )
@@ -1273,7 +1279,7 @@ def counterfactual_targets(
     # A cap reaches the restoration only through each channel's boost curve, so a cap whose
     # curves equal an earlier cap's restores the same mix: a cap that binds nowhere (45 and
     # 50 dB beside 35 on Caught Stealing; every cap past 25 on Black Bag). Comparing the
-    # curves costs nothing; the restoration they spare is two transforms a channel.
+    # curves costs nothing; the restoration they spare is a transform of the whole mix.
     restored: list[tuple[dict[str, np.ndarray], np.ndarray]] = []
     for cap in params.restore_caps_db:
         boosts = _restoration_boosts(diagnosis, cap, params, restoration)
@@ -1493,8 +1499,8 @@ class _Restoration:
     """What restoring a channel needs that does not depend on how far it is restored.
 
     The spectrum of each filtered channel, the bin axis, and the mix's own reference curve.
-    A cap changes only the ceiling applied to the boost, so recomputing these per cap was
-    three forward and three inverse transforms of a two-hour signal for one answer.
+    A cap changes only the ceiling applied to the boost, so recomputing these per cap was a
+    forward transform of a two-hour signal a channel for one answer.
     """
 
     names: list[str]
@@ -1521,7 +1527,10 @@ class _Restoration:
         diagnosis: Diagnosis,
         playback: PlaybackParams | None = None,
         names: list[str] | None = None,
+        mix_db: np.ndarray | None = None,
     ) -> None:
+        """`mix_db` is `mean_spectrum(material.mono_mix, material.fs)[1]`, when the caller
+        already has it; a mix rebuilt at other gains is measured here."""
         names = diagnosis.filtered_channels if names is None else names
         object.__setattr__(self, "names", list(names))
         mix, gains = _restoration_mix(material, playback or PlaybackParams())
@@ -1536,7 +1545,9 @@ class _Restoration:
             "bins",
             np.fft.rfftfreq(length, 1.0 / material.fs),
         )
-        object.__setattr__(self, "before_db", mean_spectrum(mix, material.fs)[1])
+        if mix_db is None or mix is not material.mono_mix:
+            mix_db = mean_spectrum(mix, material.fs)[1]
+        object.__setattr__(self, "before_db", mix_db)
 
 
 def _restoration_mix(
@@ -1638,20 +1649,29 @@ def _restored_target(
     restoration: _Restoration,
 ) -> np.ndarray:
     """The mix deficit once each channel in `boosts` (on `freqs`) is lifted and re-summed."""
-    restored = restoration.mix.copy()
+    # What the lifts add to the mix, summed as spectra: the transform is linear, so one
+    # inverse serves every channel rather than one each.
+    change = np.zeros(len(restoration.bins), dtype=complex)
     for name, boost in boosts.items():
-        samples = material.channels[name]
-        spectrum = restoration.spectra[name]
-        gain = np.interp(restoration.bins, freqs, boost, left=boost[0], right=0.0)
-        gain[~unexcluded(restoration.bins, params.exclude_bands_hz)] = 0.0
-        lifted = np.fft.irfft(spectrum * 10.0 ** (gain / 20.0), n=restoration.length)[
-            : len(samples)
-        ]
-        restored = restored + restoration.gains[name] * (lifted - samples)
+        boosted = np.flatnonzero(boost)
+        if not boosted.size:
+            continue
+        # nothing is added above the grid point the boost has closed by, a fraction of the axis
+        closed = freqs[min(int(boosted[-1]) + 1, len(freqs) - 1)]
+        bins = restoration.bins[: np.searchsorted(restoration.bins, closed, "right")]
+        gain = np.interp(bins, freqs, boost, left=boost[0], right=0.0)
+        gain[~unexcluded(bins, params.exclude_bands_hz)] = 0.0
+        change[: len(bins)] += (
+            restoration.gains[name]
+            * (10.0 ** (gain / 20.0) - 1.0)
+            * restoration.spectra[name][: len(bins)]
+        )
+    mix = restoration.mix
+    restored = mix + np.fft.irfft(change, n=restoration.length)[: len(mix)]
 
     before = restoration.before_db
     grid, deficit = supported_mix_change(
-        restoration.mix, restored, material.fs, params.confidence_z
+        mix, restored, material.fs, params.confidence_z
     )
     deficit[~unexcluded(grid, params.exclude_bands_hz)] = 0.0
     target = np.interp(DESIGN_GRID, grid, deficit, left=deficit[0], right=0.0)

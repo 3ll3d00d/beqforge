@@ -270,6 +270,91 @@ def test_a_cap_that_restores_what_another_did_is_not_restored_again(
         assert np.array_equal(alone, target), f"cap {cap}"
 
 
+@pytest.mark.parametrize("excluded", [(), ((18.0, 22.0),)])
+def test_channels_are_restored_together_as_they_would_be_one_by_one(
+    walled, monkeypatch, excluded
+) -> None:
+    """The lifts are summed as spectra and transformed back once a cap, not once a channel.
+
+    Checked against each channel lifted in the time domain on its own. The two agree to
+    rounding, not bit for bit: the sum is taken in another order.
+    """
+    import dataclasses
+
+    from beqforge import pipeline
+    from beqforge.diagnose import diagnose, unexcluded
+
+    channels = {}
+    for name, samples in walled.channels.items():
+        channels |= {name: samples, f"{name}2": 0.5 * samples}
+    material = dataclasses.replace(
+        walled, channels=channels, mono_mix=sum(channels.values())
+    )
+    params = PipelineParams(exclude_bands_hz=excluded)
+    diagnosis = diagnose(material)
+    restoration = pipeline._Restoration(
+        material, diagnosis, params.playback, list(channels)
+    )
+    freqs = diagnosis.freqs
+    knees = dict(zip(channels, np.linspace(20.0, 60.0, len(channels)), strict=True))
+    boosts = {
+        name: np.where(freqs < knee, np.linspace(12.0, 6.0, len(freqs)), 0.0)
+        for name, knee in knees.items()
+    }
+    # a channel whose boost was all above its knee adds nothing
+    boosts[next(iter(channels))] = np.zeros_like(freqs)
+
+    expected = material.mono_mix.copy()
+    for name, boost in boosts.items():
+        spectrum = np.fft.rfft(channels[name], restoration.length)
+        gain = np.interp(restoration.bins, freqs, boost, left=boost[0], right=0.0)
+        gain[~unexcluded(restoration.bins, excluded)] = 0.0
+        lifted = np.fft.irfft(spectrum * 10 ** (gain / 20), n=restoration.length)
+        expected += restoration.gains[name] * (
+            lifted[: len(material.mono_mix)] - channels[name]
+        )
+
+    seen, transforms = [], []
+    real_change, real_irfft = pipeline.supported_mix_change, np.fft.irfft
+
+    def change(before, after, *args):
+        seen.append(after)
+        return real_change(before, after, *args)
+
+    def irfft(*args, **kwargs):
+        transforms.append(1)
+        return real_irfft(*args, **kwargs)
+
+    monkeypatch.setattr(pipeline, "supported_mix_change", change)
+    monkeypatch.setattr(np.fft, "irfft", irfft)
+    pipeline._restored_target(material, freqs, boosts, params, restoration)
+    assert len(transforms) == 1
+    scale = np.max(np.abs(expected))
+    assert np.max(np.abs(expected - material.mono_mix)) > 0.1 * scale
+    np.testing.assert_allclose(seen[0], expected, rtol=0, atol=1e-12 * scale)
+
+
+def test_a_restoration_takes_the_mix_spectrum_its_caller_measured(walled) -> None:
+    """...unless the playback model rebuilds the mix, which that spectrum is not of."""
+    import dataclasses
+
+    from beqforge import pipeline
+    from beqforge.diagnose import diagnose, mean_spectrum
+
+    diagnosis = diagnose(walled)
+    given = mean_spectrum(walled.mono_mix, walled.fs)[1]
+    playback = PipelineParams().playback
+    shared = pipeline._Restoration(walled, diagnosis, playback, [], mix_db=given)
+    assert shared.before_db is given
+    assert np.array_equal(
+        pipeline._Restoration(walled, diagnosis, playback, []).before_db, given
+    )
+    louder = dataclasses.replace(playback, main_gain_db=playback.main_gain_db + 6.0)
+    rebuilt = pipeline._Restoration(walled, diagnosis, louder, [], mix_db=given)
+    assert np.array_equal(rebuilt.before_db, mean_spectrum(rebuilt.mix, walled.fs)[1])
+    assert not np.array_equal(rebuilt.before_db, given)
+
+
 def test_the_mix_is_measured_once_in_analyse_and_once_for_every_strategy(
     walled, monkeypatch
 ) -> None:

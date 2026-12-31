@@ -201,3 +201,45 @@ saving between repeats):
 | --- | --- | --- |
 | Caught Stealing, warm | 4.2, 3.8 s | 2.9, 2.4 s |
 | Black Bag, warm | 2.1, 1.8 s | 0.9, 1.0 s |
+
+## Third follow-up, 31 December 2026: one inverse transform a restoration cap
+
+`_restored_target` lifted each channel's spectrum, transformed it back and added its change to
+the mix, one inverse transform of the programme a channel for every cap. The transform is
+linear, so the changes are now summed as spectra and transformed back once, and only over the
+bins a boost reaches (a boost ends at its channel's knee, a small part of a 500 Hz axis).
+`_Restoration` also takes the mix's spectrum from the `_flat_deficit` its caller already
+measured, unless the playback model rebuilds the mix at other gains.
+
+**This one is not bit-exact, unlike everything above.** The sum is taken in another order, so
+targets move by rounding. A bit-identical form (the same restriction to the boosted bins, one
+inverse a channel) was measured and saves almost nothing: 1.30 to 1.21 s a cap on Caught
+Stealing against 0.17 s. No design version bump: an answer change is judged against the golden's
+tolerance, not bit for bit ([design-version.md](design-version.md#change)). What was checked:
+
+* `probe.py compare --tol 0` against `2bbe75e`: all 11 titles unchanged (it stores six
+  decimals).
+* Real runs of all 11 titles against `2bbe75e`'s records: every cascade, corrected curve,
+  verdict, failure and winner identical. Eight records differ in 66 fields of the
+  counterfactual candidates (fit figures, support score, `level` and `tilt` margins, recovered
+  fraction), the largest by 2e-14.
+* What the fitter is handed (the target quantised to 0.01 dB, and its placement band), the
+  proposals' labels and their notes, old code against new on 42 titles, 32 of them injected
+  variants: bit-identical on all. The largest difference in an unpriced target was 7e-10 dB.
+* `uv run pytest`: passing, the golden included. New tests: channels restored together match
+  each restored alone in the time domain to 1e-12 of peak, with and without an exclusion, on
+  one inverse transform; the caller's mix spectrum is used only for the mix it was measured
+  from (`test_design_pipeline`).
+
+Interleaved warm runs, two repeats, sleep inhibited, two virtual machines running beside them:
+
+| `target/counterfactual` | before | after |
+| --- | --- | --- |
+| Caught Stealing, warm | 3.6, 3.5 s | 1.9, 1.9 s |
+| Black Bag, warm | 1.4, 1.3 s | 1.0, 1.1 s |
+
+Left: `channels_missing_low_end` takes a Welch spectrum of every channel, about half of what
+remains. `diagnose` measured the same spectra, but `Diagnosis` keeps only each response less
+its level, and a warm run reads it from the stage cache. Keeping the spectra there would change
+`diagnose.py` and so invalidate every analysis cache; not worth it on its own, but worth adding
+to the next change that does so anyway.
