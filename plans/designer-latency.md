@@ -173,3 +173,31 @@ and the record), every record identical between the two:
 | Black Bag, warm | 7.2 s | 6.9 s | 14.2 s | 12.3 s |
 
 The pipeline's 0.3 s and the wall's 1.7-1.9 s a run are the two changes respectively.
+
+## Second follow-up, 31 December 2026: the kept fit filtered and measured once
+
+`_choose_fit` judges near-equal fits without headroom and then judges the one it keeps again
+in full. The second judge filtered the sub feed and took its Welch spectrum afresh, though
+only the headroom peak was new: 0.37 s and 0.18 s of it on Caught Stealing, against 0.19 s for
+the peak. `_judge` now leaves its last filtered feed and correction in an `_Applied` that `run`
+makes for each proposal, and a second judge of the same cascade reads both from there. Only
+the last cascade is kept (51 MB); in the 11 baseline records, all 19 candidates with more than
+one near-equal fit kept the one judged last. When none passes and the fitter's answer was not
+the last judged, it is measured again as before.
+
+* `probe.py compare --tol 0` against `62204c3`: all 11 titles unchanged.
+* The probe does not reach `run`'s use of it, so all 11 titles had a real run: every record
+  identical to the committed-code baseline record, headroom included
+  (`compare_records.py`).
+* `uv run pytest`: passing. New test: a cascade judged to choose and then in full is verified
+  once and says what separate judges say, stable or not, and another cascade never reads its
+  measurements (`test_design_playback_headroom`).
+
+Interleaved warm runs, two repeats, sleep inhibited, on a machine also running two virtual
+machines, so only the stage it touches is quoted (whole-run times moved by more than the
+saving between repeats):
+
+| judging, all candidates | before | after |
+| --- | --- | --- |
+| Caught Stealing, warm | 4.2, 3.8 s | 2.9, 2.4 s |
+| Black Bag, warm | 2.1, 1.8 s | 0.9, 1.0 s |

@@ -349,6 +349,64 @@ def test_one_filtered_waveform_serves_verify_and_headroom(monkeypatch, filters):
     )
 
 
+@pytest.mark.parametrize(
+    "filters",
+    [
+        FILTERS,
+        # unstable at the published coefficients: no waveform to keep, only the correction
+        [BiquadSpec("low_shelf", 6.137080501313293, 20.453528341353397, 1.77)],
+    ],
+)
+def test_a_fit_judged_to_choose_is_measured_again_only_for_headroom(
+    monkeypatch, filters
+):
+    """`_choose_fit` judges the fit it keeps twice: the second reuses the first's waveform
+    and correction, and says what a judge that had neither says."""
+    from beqforge.diagnose import Diagnosis
+    from tests.test_design_playback import material
+
+    monkeypatch.setattr(pipeline, "judged_band_hz", lambda *args: (5, 200))
+    programme_ = material()
+    params = pipeline.PipelineParams()
+    sub = bass_managed_sum(programme_, playback=params.playback)
+    verified = []
+    real_verify = pipeline.verify
+
+    def counted(cascade, *args, **kwargs):
+        verified.append(cascade)
+        return real_verify(cascade, *args, **kwargs)
+
+    monkeypatch.setattr(pipeline, "verify", counted)
+
+    def judge(cascade, **kwargs):
+        return pipeline._judge(
+            "twice",
+            cascade,
+            None,
+            0,
+            programme_,
+            Diagnosis(DESIGN_GRID, np.zeros_like(DESIGN_GRID), {}),
+            params,
+            sub_samples=sub,
+            **kwargs,
+        )
+
+    def assert_same(a, b):
+        # an unavailable measurement's NaN offset is not equal to itself
+        assert repr(a.headroom) == repr(b.headroom)
+        assert_same_candidate(replace(a, headroom=None), replace(b, headroom=None))
+
+    applied = pipeline._Applied()
+    chosen = judge(filters, measured=False, applied=applied)
+    kept = judge(filters, measured=True, applied=applied)
+    assert len(verified) == 1
+    assert_same(chosen, judge(filters, measured=False))
+    assert_same(kept, judge(filters, measured=True))
+    # another cascade is never judged on the last one's measurements
+    other = [BiquadSpec("low_shelf", 40, 6, 0.707)]
+    assert_same(judge(other, applied=applied), judge(other))
+
+
 def test_a_corrected_waveform_must_align_with_the_samples():
     from beqforge.verify import device_waveform, verify
 
